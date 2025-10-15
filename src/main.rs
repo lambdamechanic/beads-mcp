@@ -1,4 +1,8 @@
-use pmcp::{Error, Server, ServerCapabilities, SimpleTool};
+use pmcp::server::adapters::{GenericTransportAdapter, TransportAdapter};
+use pmcp::server::builder::ServerCoreBuilder;
+use pmcp::server::core::{ProtocolHandler, ServerCore};
+use pmcp::shared::{Transport as TransportTrait, TransportMessage};
+use pmcp::{Error, ServerCapabilities, SimpleTool};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
@@ -183,29 +187,119 @@ struct SimpleGlobalArgs {
     global: GlobalOptions,
 }
 
-fn build_server() -> Result<Server, Error> {
-    Server::builder()
+macro_rules! register_beads_tools {
+    ($builder:expr) => {{
+        $builder
+            .tool("bd-list", list_tool())
+            .tool("bd-ready", ready_tool())
+            .tool("bd-show", show_tool())
+            .tool("bd-create", create_tool())
+            .tool("bd-update", update_tool())
+            .tool("bd-close", close_tool())
+            .tool("bd-blocked", blocked_tool())
+            .tool("bd-stats", stats_tool())
+            .tool("bd-quickstart", quickstart_tool())
+            .tool("bd-version", version_tool())
+            .tool("bd-init", init_tool())
+            .tool("bd-export", export_tool())
+            .tool("bd-import", import_tool())
+            .tool("bd-dep-add", dep_add_tool())
+            .tool("bd-dep-remove", dep_remove_tool())
+            .tool("bd-dep-cycles", dep_cycles_tool())
+            .tool("bd-dep-tree", dep_tree_tool())
+    }};
+}
+
+fn build_server_core() -> Result<ServerCore, Error> {
+    let builder = ServerCoreBuilder::new()
         .name("bd-mcp-wrapper")
         .version(env!("CARGO_PKG_VERSION"))
-        .capabilities(ServerCapabilities::tools_only())
-        .tool("bd-list", list_tool())
-        .tool("bd-ready", ready_tool())
-        .tool("bd-show", show_tool())
-        .tool("bd-create", create_tool())
-        .tool("bd-update", update_tool())
-        .tool("bd-close", close_tool())
-        .tool("bd-blocked", blocked_tool())
-        .tool("bd-stats", stats_tool())
-        .tool("bd-quickstart", quickstart_tool())
-        .tool("bd-version", version_tool())
-        .tool("bd-init", init_tool())
-        .tool("bd-export", export_tool())
-        .tool("bd-import", import_tool())
-        .tool("bd-dep-add", dep_add_tool())
-        .tool("bd-dep-remove", dep_remove_tool())
-        .tool("bd-dep-cycles", dep_cycles_tool())
-        .tool("bd-dep-tree", dep_tree_tool())
-        .build()
+        .capabilities(ServerCapabilities::tools_only());
+    let builder = register_beads_tools!(builder);
+    builder.build()
+}
+
+#[derive(Debug)]
+struct LoggingTransport<T> {
+    inner: T,
+    enabled: bool,
+    label: &'static str,
+}
+
+impl<T> LoggingTransport<T> {
+    fn new(label: &'static str, inner: T) -> Self {
+        let enabled = std::env::var("BEADS_MCP_TRACE")
+            .map(|value| value != "0")
+            .unwrap_or(false);
+        Self {
+            inner,
+            enabled,
+            label,
+        }
+    }
+
+    fn log(&self, direction: &str, message: &TransportMessage) {
+        if !self.enabled {
+            return;
+        }
+
+        let summary = match message {
+            TransportMessage::Request { request, .. } => match request {
+                pmcp::types::Request::Client(client_req) => match client_req.as_ref() {
+                    pmcp::types::ClientRequest::Initialize(_) => "client initialize".to_string(),
+                    pmcp::types::ClientRequest::ListTools(_) => "client tools/list".to_string(),
+                    pmcp::types::ClientRequest::CallTool(call) => {
+                        format!("client tools/call {}", call.name)
+                    }
+                    other => format!("client request {:?}", other),
+                },
+                pmcp::types::Request::Server(server_req) => {
+                    format!("server request {:?}", server_req)
+                }
+            },
+            TransportMessage::Response(response) => {
+                format!("response id {:?}", response.id)
+            }
+            TransportMessage::Notification(notification) => {
+                format!("notification {:?}", notification)
+            }
+        };
+
+        let payload = serde_json::to_string_pretty(message)
+            .unwrap_or_else(|error| format!("<serde error: {error}>"));
+
+        eprintln!("[mcp:{}] {} {}", self.label, direction, summary);
+        eprintln!("[mcp:{}] {} payload:\n{}", self.label, direction, payload);
+    }
+}
+
+#[pmcp::async_trait]
+impl<T> TransportTrait for LoggingTransport<T>
+where
+    T: TransportTrait + Send + Sync + std::fmt::Debug,
+{
+    async fn send(&mut self, message: TransportMessage) -> pmcp::Result<()> {
+        self.log("send", &message);
+        self.inner.send(message).await
+    }
+
+    async fn receive(&mut self) -> pmcp::Result<TransportMessage> {
+        let message = self.inner.receive().await?;
+        self.log("recv", &message);
+        Ok(message)
+    }
+
+    async fn close(&mut self) -> pmcp::Result<()> {
+        self.inner.close().await
+    }
+
+    fn is_connected(&self) -> bool {
+        self.inner.is_connected()
+    }
+
+    fn transport_type(&self) -> &'static str {
+        self.inner.transport_type()
+    }
 }
 
 #[tokio::main]
@@ -215,11 +309,30 @@ async fn main() -> Result<(), Error> {
         .with_writer(std::io::stderr)
         .try_init();
 
-    let server = build_server()?;
+    let server = std::sync::Arc::new(build_server_core()?);
+    let handler: std::sync::Arc<dyn ProtocolHandler> = server.clone();
+    let transport = LoggingTransport::new("stdio", pmcp::shared::StdioTransport::new());
+    let adapter = GenericTransportAdapter::new(transport);
 
-    server.run_stdio().await?;
+    let result = adapter.serve(handler).await;
 
-    Ok(())
+    match result {
+        Ok(()) => {
+            if !server.is_initialized().await {
+                let message = "No MCP initialize request received. Ensure stdin uses 'Content-Length' framing per https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#stdio";
+                eprintln!("{message}");
+                Err(Error::validation(message))
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "beads-mcp stdio transport error: {err}.\nEnsure input follows MCP stdio framing with Content-Length headers: https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#stdio"
+            );
+            Err(err)
+        }
+    }
 }
 
 fn list_tool() -> SimpleTool<
@@ -996,7 +1109,9 @@ fn shell_escape(part: &str) -> String {
 mod tests {
     use super::*;
     use pmcp::error::TransportError;
+    use pmcp::server::adapters::TransportAdapter;
     use pmcp::shared::TransportMessage;
+    use pmcp::types::{ClientRequest, Request};
     use pmcp::{
         CallToolResult, Client, ClientCapabilities, Content, RequestHandlerExtra, ToolHandler,
         Transport, async_trait,
@@ -1110,6 +1225,7 @@ mod tests {
                 return Err(TransportError::ConnectionClosed.into());
             }
 
+            log_transport_message(self.name, "send", &message);
             self.tx.send(message).await.map_err(|error| {
                 self.closed.store(true, Ordering::Release);
                 TransportError::Send(format!("{} transport send failed: {error}", self.name)).into()
@@ -1123,7 +1239,10 @@ mod tests {
 
             let mut receiver = self.rx.lock().await;
             match receiver.recv().await {
-                Some(message) => Ok(message),
+                Some(message) => {
+                    log_transport_message(self.name, "recv", &message);
+                    Ok(message)
+                }
                 None => {
                     self.closed.store(true, Ordering::Release);
                     Err(TransportError::ConnectionClosed.into())
@@ -1163,6 +1282,34 @@ mod tests {
         (client, server)
     }
 
+    fn log_transport_message(name: &str, direction: &str, message: &TransportMessage) {
+        let summary = match message {
+            TransportMessage::Request { request, .. } => match request {
+                Request::Client(client_req) => match client_req.as_ref() {
+                    ClientRequest::Initialize(_) => "client initialize".to_string(),
+                    ClientRequest::ListTools(_) => "client listTools".to_string(),
+                    ClientRequest::CallTool(call) => {
+                        format!("client callTool {}", call.name)
+                    }
+                    other => format!("client request {:?}", other),
+                },
+                Request::Server(server_req) => format!("server request {:?}", server_req),
+            },
+            TransportMessage::Response(response) => {
+                format!("response id {:?}", response.id)
+            }
+            TransportMessage::Notification(notification) => {
+                format!("notification {:?}", notification)
+            }
+        };
+
+        let payload = serde_json::to_string_pretty(message)
+            .unwrap_or_else(|error| format!("<serde error: {error}>"));
+
+        eprintln!("[mcp:{name}] {direction} {summary}");
+        eprintln!("[mcp:{name}] {direction} payload:\n{payload}");
+    }
+
     fn parse_tool_result_json(result: &CallToolResult) -> Value {
         let text_content = result
             .content
@@ -1181,10 +1328,12 @@ mod tests {
         let workspace = TestWorkspace::new().await?;
 
         let (client_transport, server_transport) = memory_transport_pair(32);
-        let server = build_server()?;
+        let server = std::sync::Arc::new(build_server_core()?);
+        let adapter = pmcp::server::adapters::GenericTransportAdapter::new(server_transport);
+        let handler = server.clone() as std::sync::Arc<dyn pmcp::server::core::ProtocolHandler>;
 
         let server_handle = tokio::spawn(async move {
-            if let Err(error) = server.run(server_transport).await {
+            if let Err(error) = adapter.serve(handler).await {
                 eprintln!("server exited with error: {error:?}");
             }
         });
