@@ -5,6 +5,7 @@ use tokio::process::Command;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GlobalOptions {
     #[serde(default)]
     actor: Option<String>,
@@ -15,6 +16,7 @@ struct GlobalOptions {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ListArgs {
     #[serde(default)]
     assignee: Option<String>,
@@ -31,6 +33,7 @@ struct ListArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ReadyArgs {
     #[serde(default)]
     assignee: Option<String>,
@@ -43,6 +46,7 @@ struct ReadyArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ShowArgs {
     id: String,
     #[serde(flatten)]
@@ -50,6 +54,7 @@ struct ShowArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CreateArgs {
     title: String,
     #[serde(default)]
@@ -71,6 +76,7 @@ struct CreateArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateArgs {
     id: String,
     #[serde(default)]
@@ -92,6 +98,7 @@ struct UpdateArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CloseArgs {
     ids: Vec<String>,
     #[serde(default)]
@@ -101,6 +108,7 @@ struct CloseArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct InitArgs {
     #[serde(default)]
     prefix: Option<String>,
@@ -109,6 +117,7 @@ struct InitArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ExportArgs {
     #[serde(default)]
     format: Option<String>,
@@ -121,6 +130,7 @@ struct ExportArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ImportArgs {
     #[serde(default)]
     dry_run: Option<bool>,
@@ -137,6 +147,7 @@ struct ImportArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DepAddArgs {
     issue_id: String,
     depends_on_id: String,
@@ -148,6 +159,7 @@ struct DepAddArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DepRemoveArgs {
     issue_id: String,
     depends_on_id: String,
@@ -156,6 +168,7 @@ struct DepRemoveArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DepTreeArgs {
     #[serde(default)]
     issue_id: Option<String>,
@@ -164,18 +177,14 @@ struct DepTreeArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SimpleGlobalArgs {
     #[serde(flatten)]
     global: GlobalOptions,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Error> {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .try_init();
-
-    let server = Server::builder()
+fn build_server() -> Result<Server, Error> {
+    Server::builder()
         .name("bd-mcp-wrapper")
         .version(env!("CARGO_PKG_VERSION"))
         .capabilities(ServerCapabilities::tools_only())
@@ -196,7 +205,17 @@ async fn main() -> Result<(), Error> {
         .tool("bd-dep-remove", dep_remove_tool())
         .tool("bd-dep-cycles", dep_cycles_tool())
         .tool("bd-dep-tree", dep_tree_tool())
-        .build()?;
+        .build()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    let server = build_server()?;
 
     server.run_stdio().await?;
 
@@ -858,33 +877,35 @@ async fn run_bd(arguments: Vec<String>) -> Result<Value, Error> {
         .collect::<Vec<_>>()
         .join(" ");
 
+    if !output.status.success() {
+        let message = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            "bd command failed".to_string()
+        };
+        return Err(Error::internal(format!(
+            "bd command failed ({display}): {message}"
+        )));
+    }
+
     let mut result = json!({
         "command": {
             "argv": cmd,
             "display": display,
         },
-        "success": output.status.success(),
+        "success": true,
         "exitCode": output.status.code(),
-        "stdout": stdout,
+        "stdout": stdout.clone(),
     });
 
     if !stderr.is_empty() {
-        result["stderr"] = Value::String(stderr.clone());
+        result["stderr"] = Value::String(stderr);
     }
 
     if let Some(parsed) = parse_json_output(&stdout) {
         result["parsedOutput"] = parsed;
-    }
-
-    if !output.status.success() {
-        let message = if !stderr.is_empty() {
-            stderr
-        } else if let Some(Value::String(text)) = result.get("stdout") {
-            text.clone()
-        } else {
-            "bd command failed".to_string()
-        };
-        result["error"] = Value::String(format!("bd command failed ({display}): {message}"));
     }
 
     Ok(result)
@@ -974,23 +995,50 @@ fn shell_escape(part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pmcp::{RequestHandlerExtra, ToolHandler};
+    use pmcp::error::TransportError;
+    use pmcp::shared::TransportMessage;
+    use pmcp::{
+        CallToolResult, Client, ClientCapabilities, Content, RequestHandlerExtra, ToolHandler,
+        Transport, async_trait,
+    };
     use serde_json::{Value, json};
     use std::error::Error;
+    use std::fmt;
     use std::path::{Path, PathBuf};
+    use std::sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+    use tokio::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    static WORKSPACE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
     struct TestWorkspace {
         dir: tempfile::TempDir,
         previous_dir: PathBuf,
+        _permit: OwnedSemaphorePermit,
     }
 
     impl TestWorkspace {
-        fn new() -> std::io::Result<Self> {
+        async fn new() -> std::io::Result<Self> {
+            let semaphore = WORKSPACE_SEMAPHORE
+                .get_or_init(|| Arc::new(Semaphore::new(1)))
+                .clone();
+            let permit = semaphore
+                .acquire_owned()
+                .await
+                .expect("workspace semaphore closed");
+
             let previous_dir = std::env::current_dir()?;
             let dir = tempfile::tempdir()?;
             std::env::set_current_dir(dir.path())?;
-            Ok(Self { dir, previous_dir })
+            Ok(Self {
+                dir,
+                previous_dir,
+                _permit: permit,
+            })
         }
 
         fn path(&self) -> &Path {
@@ -1022,9 +1070,232 @@ mod tests {
         }
     }
 
+    const MCP_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct MemoryTransport {
+        name: &'static str,
+        rx: Mutex<mpsc::Receiver<TransportMessage>>,
+        tx: mpsc::Sender<TransportMessage>,
+        closed: AtomicBool,
+    }
+
+    impl MemoryTransport {
+        fn new(
+            name: &'static str,
+            rx: mpsc::Receiver<TransportMessage>,
+            tx: mpsc::Sender<TransportMessage>,
+        ) -> Self {
+            Self {
+                name,
+                rx: Mutex::new(rx),
+                tx,
+                closed: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl fmt::Debug for MemoryTransport {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MemoryTransport")
+                .field("name", &self.name)
+                .field("closed", &self.closed.load(Ordering::Relaxed))
+                .finish()
+        }
+    }
+
+    #[async_trait]
+    impl Transport for MemoryTransport {
+        async fn send(&mut self, message: TransportMessage) -> pmcp::Result<()> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TransportError::ConnectionClosed.into());
+            }
+
+            self.tx.send(message).await.map_err(|error| {
+                self.closed.store(true, Ordering::Release);
+                TransportError::Send(format!("{} transport send failed: {error}", self.name)).into()
+            })
+        }
+
+        async fn receive(&mut self) -> pmcp::Result<TransportMessage> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(TransportError::ConnectionClosed.into());
+            }
+
+            let mut receiver = self.rx.lock().await;
+            match receiver.recv().await {
+                Some(message) => Ok(message),
+                None => {
+                    self.closed.store(true, Ordering::Release);
+                    Err(TransportError::ConnectionClosed.into())
+                }
+            }
+        }
+
+        async fn close(&mut self) -> pmcp::Result<()> {
+            self.closed.store(true, Ordering::Release);
+            {
+                let mut receiver = self.rx.lock().await;
+                receiver.close();
+            }
+            let (replacement, _rx) = mpsc::channel(1);
+            self.tx = replacement;
+            Ok(())
+        }
+
+        fn is_connected(&self) -> bool {
+            !self.closed.load(Ordering::Acquire)
+        }
+
+        fn transport_type(&self) -> &'static str {
+            self.name
+        }
+    }
+
+    fn memory_transport_pair(buffer: usize) -> (MemoryTransport, MemoryTransport) {
+        let (client_to_server_tx, client_to_server_rx) = mpsc::channel(buffer);
+        let (server_to_client_tx, server_to_client_rx) = mpsc::channel(buffer);
+
+        let client =
+            MemoryTransport::new("memory-client", server_to_client_rx, client_to_server_tx);
+        let server =
+            MemoryTransport::new("memory-server", client_to_server_rx, server_to_client_tx);
+
+        (client, server)
+    }
+
+    fn parse_tool_result_json(result: &CallToolResult) -> Value {
+        let text_content = result
+            .content
+            .iter()
+            .find_map(|content| match content {
+                Content::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("tool result should include text content");
+
+        serde_json::from_str(&text_content).expect("tool result content should be valid JSON")
+    }
+
+    #[tokio::test]
+    async fn mcp_client_lists_tools_and_runs_bd_list() -> Result<(), Box<dyn Error>> {
+        let workspace = TestWorkspace::new().await?;
+
+        let (client_transport, server_transport) = memory_transport_pair(32);
+        let server = build_server()?;
+
+        let server_handle = tokio::spawn(async move {
+            if let Err(error) = server.run(server_transport).await {
+                eprintln!("server exited with error: {error:?}");
+            }
+        });
+
+        let mut client = Client::new(client_transport);
+
+        let init = tokio::time::timeout(
+            MCP_TIMEOUT,
+            client.initialize(ClientCapabilities::default()),
+        )
+        .await
+        .expect("client initialization timed out")?;
+        assert_eq!(init.server_info.name, "bd-mcp-wrapper");
+        assert!(
+            init.capabilities.tools.is_some(),
+            "server did not advertise tool capabilities"
+        );
+
+        let listed_tools = tokio::time::timeout(MCP_TIMEOUT, client.list_tools(None))
+            .await
+            .expect("listTools timed out")?;
+        assert!(
+            listed_tools.tools.iter().any(|tool| tool.name == "bd-list"),
+            "bd-list tool not returned by server"
+        );
+
+        let init_result = tokio::time::timeout(
+            MCP_TIMEOUT,
+            client.call_tool("bd-init".to_string(), json!({ "prefix": "TST" })),
+        )
+        .await
+        .expect("bd-init timed out")?;
+        assert!(
+            !init_result.is_error,
+            "bd-init reported error: {:?}",
+            init_result.content
+        );
+
+        let db_path = workspace.path().join(".beads").join("TST.db");
+        assert!(
+            db_path.exists(),
+            "bd-init did not produce database at {:?}",
+            db_path
+        );
+        let db = db_path.to_string_lossy().to_string();
+
+        for title in ["First MCP task", "Second MCP task"] {
+            let create = tokio::time::timeout(
+                MCP_TIMEOUT,
+                client.call_tool(
+                    "bd-create".to_string(),
+                    json!({ "title": title, "db": db.clone(), "json": true }),
+                ),
+            )
+            .await
+            .expect("bd-create timed out")?;
+            assert!(
+                !create.is_error,
+                "bd-create returned error for title {title}"
+            );
+
+            let create_json = parse_tool_result_json(&create);
+            let created_issue = create_json
+                .get("parsedOutput")
+                .and_then(Value::as_object)
+                .expect("bd-create should include parsedOutput object");
+            assert!(
+                created_issue.get("id").and_then(Value::as_str).is_some(),
+                "bd-create response missing issue id"
+            );
+        }
+
+        let list_result = tokio::time::timeout(
+            MCP_TIMEOUT,
+            client.call_tool(
+                "bd-list".to_string(),
+                json!({ "db": db.clone(), "json": true }),
+            ),
+        )
+        .await
+        .expect("bd-list timed out")?;
+        assert!(!list_result.is_error, "bd-list returned error");
+
+        let list_json = parse_tool_result_json(&list_result);
+        let tasks = list_json
+            .get("parsedOutput")
+            .and_then(Value::as_array)
+            .expect("bd-list should include parsedOutput array");
+        assert!(
+            !tasks.is_empty(),
+            "bd-list did not return any tasks: {tasks:?}"
+        );
+
+        for task in tasks {
+            assert!(task.is_object(), "task entries should be objects: {task:?}");
+            let id = task.get("id").and_then(Value::as_str);
+            let title = task.get("title").and_then(Value::as_str);
+            assert!(id.is_some(), "task missing id field: {task:?}");
+            assert!(title.is_some(), "task missing title field: {task:?}");
+        }
+
+        drop(client);
+        server_handle.abort();
+        let _ = server_handle.await;
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn all_tools_execute_with_real_bd() -> Result<(), Box<dyn Error>> {
-        let workspace = TestWorkspace::new()?;
+        let workspace = TestWorkspace::new().await?;
         let mut counter = 0u64;
 
         let init = ToolHandler::handle(
@@ -1116,8 +1387,8 @@ mod tests {
         let dep_add = ToolHandler::handle(
             &dep_add_tool(),
             json!({
-                "issue_id": second_id.clone(),
-                "depends_on_id": first_id.clone(),
+                "issueId": second_id.clone(),
+                "dependsOnId": first_id.clone(),
                 "type": "blocks",
                 "db": db.clone(),
                 "json": true
@@ -1137,7 +1408,7 @@ mod tests {
 
         let dep_tree = ToolHandler::handle(
             &dep_tree_tool(),
-            json!({ "issue_id": second_id.clone(), "db": db.clone(), "json": true }),
+            json!({ "issueId": second_id.clone(), "db": db.clone(), "json": true }),
             next_extra(&mut counter),
         )
         .await?;
@@ -1154,8 +1425,8 @@ mod tests {
         let dep_remove = ToolHandler::handle(
             &dep_remove_tool(),
             json!({
-                "issue_id": second_id.clone(),
-                "depends_on_id": first_id.clone(),
+                "issueId": second_id.clone(),
+                "dependsOnId": first_id.clone(),
                 "db": db.clone(),
                 "json": true
             }),
@@ -1186,7 +1457,7 @@ mod tests {
             &import_tool(),
             json!({
                 "input": export_path.to_string_lossy(),
-                "dry_run": true,
+                "dryRun": true,
                 "db": db.clone(),
                 "json": true
             }),
